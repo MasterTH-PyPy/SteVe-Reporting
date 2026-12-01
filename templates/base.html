@@ -35,6 +35,20 @@
             <i class="bi bi-ev-station me-1"></i>Wallboxen
           </a>
         </li>
+        <li class="nav-item">
+          <a class="nav-link {% if request.endpoint == 'invoices_page' %}active{% endif %}"
+             href="{{ url_for('invoices_page') }}">
+            <i class="bi bi-receipt me-1"></i>Rechnungen
+          </a>
+        </li>
+        {% endif %}
+        {% if session.role in ('user', 'userplus') %}
+        <li class="nav-item">
+          <a class="nav-link {% if request.endpoint == 'my_invoices' %}active{% endif %}"
+             href="{{ url_for('my_invoices') }}">
+            <i class="bi bi-receipt me-1"></i>Meine Rechnungen
+          </a>
+        </li>
         {% endif %}
         {% if session.role == 'admin' %}
         <li class="nav-item">

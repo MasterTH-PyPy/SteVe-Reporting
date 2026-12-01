@@ -93,6 +93,17 @@ Port, zusätzliche Netzwerke oder weitere Umgebungsvariablen gehören in die
 `docker-compose.override.yml` (Vorlage: `docker-compose.override.yml.example`),
 nicht in die `docker-compose.yml`. Auch diese Datei ist git-ignoriert.
 
+## Rechnungen
+
+Buchhaltung und Admin können unter **Rechnungen** je Mitarbeiter eine Rechnung
+(PDF oder Bild, max. 10 MB) mit Zeitraum und optionaler Rechnungsnummer
+hochladen. Jeder Mitarbeiter sieht und lädt seine eigenen unter **Meine
+Rechnungen**; fremde Rechnungen sind nicht zugänglich.
+
+Die Dateien liegen im persistenten App-Volume unter `data/invoices/` und werden
+nur über eine rechtegeprüfte Download-Route ausgeliefert (nicht öffentlich
+statisch). Zugeordnet wird an die Mitarbeiter-Konten (Rolle `user`/`userplus`).
+
 ## Zugriff auf die SteVe-Datenbank
 
 Die App fragt die SteVe-DB per `docker exec` im MariaDB-Container ab. Dafür wird

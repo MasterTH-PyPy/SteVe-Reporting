@@ -1,0 +1,115 @@
+{% extends "base.html" %}
+{% block title %}Rechnungen – SteVe{% endblock %}
+
+{% macro emp_label(row) -%}
+{{ row.steve_user or row.username }}{% if row.steve_user %} <span class="text-muted">({{ row.username }})</span>{% endif %}
+{%- endmacro %}
+
+{% block content %}
+<div class="mb-4">
+  <h3 class="fw-bold mb-1"><i class="bi bi-receipt me-2 text-primary"></i>Rechnungen</h3>
+  <p class="text-muted mb-0">Rechnungen je Mitarbeiter hochladen. Jeder Mitarbeiter sieht seine eigenen unter „Meine Rechnungen“.</p>
+</div>
+
+{# ── Upload ─────────────────────────────────────────────── #}
+<div class="card border-0 shadow-sm mb-4">
+  <div class="card-header bg-transparent fw-semibold"><i class="bi bi-cloud-arrow-up me-1 text-primary"></i>Rechnung hochladen</div>
+  <div class="card-body">
+    {% if employees %}
+    <form method="post" action="{{ url_for('invoice_upload') }}" enctype="multipart/form-data" class="row g-3 align-items-end">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <div class="col-12 col-md-4">
+        <label class="form-label fw-semibold small" for="user_id">Mitarbeiter</label>
+        <select class="form-select form-select-sm" id="user_id" name="user_id" required>
+          <option value="">— bitte wählen —</option>
+          {% for e in employees %}
+          <option value="{{ e.id }}" {% if selected == e.id|string %}selected{% endif %}>{{ e.steve_user or e.username }}{% if e.steve_user %} ({{ e.username }}){% endif %}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="col-6 col-md-2">
+        <label class="form-label fw-semibold small" for="period">Zeitraum</label>
+        <input type="month" class="form-control form-control-sm" id="period" name="period" required>
+      </div>
+      <div class="col-6 col-md-3">
+        <label class="form-label fw-semibold small" for="invoice_number">Rechnungsnummer</label>
+        <input type="text" class="form-control form-control-sm" id="invoice_number" name="invoice_number"
+               maxlength="64" placeholder="optional" autocomplete="off">
+      </div>
+      <div class="col-12 col-md-3">
+        <label class="form-label fw-semibold small" for="file">Datei (PDF/Bild, max. 10 MB)</label>
+        <div class="input-group input-group-sm">
+          <input type="file" class="form-control" id="file" name="file" accept=".pdf,image/*" required>
+          <button class="btn btn-primary" type="submit"><i class="bi bi-upload me-1"></i>Hochladen</button>
+        </div>
+      </div>
+    </form>
+    {% else %}
+    <p class="text-muted mb-0">
+      Es gibt noch keine Mitarbeiter-Konten. Lege zuerst in der
+      <a href="{{ url_for('admin_users') }}">Benutzerverwaltung</a> (oder über „Tag anlegen → Mitarbeiter“) ein Konto an.
+    </p>
+    {% endif %}
+  </div>
+</div>
+
+{# ── Liste ──────────────────────────────────────────────── #}
+<div class="card border-0 shadow-sm">
+  <div class="card-header bg-transparent d-flex flex-wrap gap-2 justify-content-between align-items-center">
+    <span class="fw-semibold"><i class="bi bi-list-ul me-1 text-primary"></i>Hochgeladene Rechnungen</span>
+    <form method="get" class="d-flex align-items-center gap-2">
+      <label class="small text-muted mb-0" for="filter">Mitarbeiter:</label>
+      <select class="form-select form-select-sm w-auto" id="filter" name="user_id" onchange="this.form.submit()">
+        <option value="">alle</option>
+        {% for e in employees %}
+        <option value="{{ e.id }}" {% if selected == e.id|string %}selected{% endif %}>{{ e.steve_user or e.username }}</option>
+        {% endfor %}
+      </select>
+    </form>
+  </div>
+  <div class="card-body p-0">
+    <div class="table-responsive">
+      <table class="table table-hover align-middle mb-0">
+        <thead class="table-dark">
+          <tr>
+            <th>Mitarbeiter</th>
+            <th>Zeitraum</th>
+            <th>Rechnungsnr.</th>
+            <th>Datei</th>
+            <th>Hochgeladen</th>
+            <th class="text-end">Aktion</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for inv in invoices %}
+          <tr>
+            <td>{{ emp_label(inv) }}</td>
+            <td class="text-nowrap">{{ inv.period }}</td>
+            <td>{{ inv.invoice_number or '–' }}</td>
+            <td>
+              <a href="{{ url_for('invoice_download', iid=inv.id) }}">
+                <i class="bi {{ 'bi-filetype-pdf' if inv.content_type == 'application/pdf' else 'bi-file-image' }} me-1"></i>{{ inv.orig_name }}
+              </a>
+              <span class="text-muted small">({{ (inv.size / 1024) | round | int }} KB)</span>
+            </td>
+            <td class="small text-muted text-nowrap">{{ inv.uploaded_at | de_dt }}<br>{{ inv.uploaded_by }}</td>
+            <td class="text-end">
+              <form method="post" action="{{ url_for('invoice_delete', iid=inv.id) }}" class="d-inline"
+                    onsubmit="return confirm('Diese Rechnung wirklich löschen?');">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button class="btn btn-outline-danger btn-sm" title="Löschen"><i class="bi bi-trash"></i></button>
+              </form>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% if not invoices %}
+    <div class="text-center text-muted py-5">
+      <i class="bi bi-inbox fs-1 d-block mb-2"></i>Noch keine Rechnungen{% if selected %} für diesen Mitarbeiter{% endif %}.
+    </div>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}

@@ -30,6 +30,7 @@ from flask import (
     session, flash, send_file, g, abort, jsonify
 )
 from werkzeug.middleware.proxy_fix import ProxyFix
+from werkzeug.utils import secure_filename
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from flask_wtf.csrf import CSRFProtect
@@ -44,6 +45,8 @@ from collections import defaultdict
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH  = os.path.join(BASE_DIR, "data", "users.db")
+INVOICE_DIR = os.path.join(BASE_DIR, "data", "invoices")   # Rechnungs-Uploads (persistentes Volume)
+INVOICE_MAX_BYTES = 10 * 1024 * 1024                        # 10 MB je Datei
 
 # SteVe-DB-Verbindung aus Umgebungsvariablen (via docker-compose env_file)
 DOCKER_CONTAINER = os.environ.get("DOCKER_CONTAINER", "steve-db-1")
@@ -65,7 +68,7 @@ def _default_app_container(db_name: str) -> str:
 STEVE_APP_CONTAINER = os.environ.get("STEVE_APP_CONTAINER", "") or _default_app_container(DOCKER_CONTAINER)
 
 ROLES = ["admin", "buchhaltung", "userplus", "user"]
-APP_VERSION = "1.11.0"
+APP_VERSION = "1.12.0"
 
 # ─────────────────────────────────────────────
 # Logging
@@ -122,6 +125,7 @@ app.config["SESSION_COOKIE_SECURE"]   = True
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["WTF_CSRF_TIME_LIMIT"]     = 3600  # 1h
+app.config["MAX_CONTENT_LENGTH"]      = INVOICE_MAX_BYTES + 1024 * 1024  # Upload-Obergrenze (+Headroom)
 
 csrf    = CSRFProtect(app)
 limiter = Limiter(get_remote_address, app=app, default_limits=[])
@@ -239,7 +243,20 @@ def init_db():
             id   INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT NOT NULL UNIQUE
         );
+        CREATE TABLE IF NOT EXISTS invoices (
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id        INTEGER NOT NULL,
+            period         TEXT,
+            invoice_number TEXT,
+            orig_name      TEXT NOT NULL,
+            stored_name    TEXT NOT NULL,
+            content_type   TEXT,
+            size           INTEGER,
+            uploaded_by    TEXT,
+            uploaded_at    TEXT NOT NULL
+        );
     """)
+    os.makedirs(INVOICE_DIR, exist_ok=True)
     # Migration: Spalten nachrüsten falls sie noch fehlen
     cols = {r[1] for r in db.execute("PRAGMA table_info(web_users)")}
     if "created_at" not in cols:
@@ -2969,6 +2986,161 @@ def api_tag_delete(pk):
         if linked and not fetch_chips_for_note(key):
             msg += f" Hinweis: Konto {', '.join(linked)} hat jetzt keinen Chip mehr."
     return jsonify(ok=True, message=msg, tags=fetch_ocpp_tags())
+
+
+# ─────────────────────────────────────────────
+# Rechnungen: Buchhaltung/Admin laden hoch, Mitarbeiter sehen die eigenen
+# ─────────────────────────────────────────────
+
+_INVOICE_MAGIC = [
+    (b"%PDF",                    "application/pdf", "pdf"),
+    (b"\x89PNG\r\n\x1a\n",       "image/png",       "png"),
+    (b"\xff\xd8\xff",            "image/jpeg",      "jpg"),
+    (b"GIF87a",                  "image/gif",       "gif"),
+    (b"GIF89a",                  "image/gif",       "gif"),
+]
+
+
+def _sniff_invoice(head: bytes):
+    """(mimetype, ext) anhand der Dateisignatur, oder (None, None)."""
+    for sig, mime, ext in _INVOICE_MAGIC:
+        if head.startswith(sig):
+            return mime, ext
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp", "webp"
+    return None, None
+
+
+def list_employees():
+    """Mitarbeiter-Konten (Rollen user/userplus) für die Zuordnung."""
+    return get_db().execute(
+        "SELECT id, username, steve_user FROM web_users "
+        "WHERE role IN ('user', 'userplus') ORDER BY COALESCE(steve_user, username) COLLATE NOCASE"
+    ).fetchall()
+
+
+def _invoice_label(row) -> str:
+    return (row["steve_user"] or row["username"]) if row else ""
+
+
+@app.route("/rechnungen")
+@role_required("buchhaltung", "admin")
+def invoices_page():
+    db = get_db()
+    employees = list_employees()
+    sel = request.args.get("user_id", "")
+    sql = ("SELECT i.*, u.username, u.steve_user FROM invoices i "
+           "JOIN web_users u ON u.id = i.user_id")
+    params = ()
+    if sel.isdigit():
+        sql += " WHERE i.user_id = ?"
+        params = (int(sel),)
+    sql += " ORDER BY i.period DESC, i.uploaded_at DESC"
+    rows = db.execute(sql, params).fetchall()
+    return render_template("rechnungen.html", invoices=rows, employees=employees,
+                           selected=sel, username=session["username"])
+
+
+@app.route("/rechnungen/upload", methods=["POST"])
+@role_required("buchhaltung", "admin")
+def invoice_upload():
+    db = get_db()
+    user_id = (request.form.get("user_id") or "").strip()
+    period  = (request.form.get("period") or "").strip()
+    number  = (request.form.get("invoice_number") or "").strip()[:64]
+    file    = request.files.get("file")
+
+    emp = db.execute("SELECT id FROM web_users WHERE id = ? AND role IN ('user','userplus')",
+                     (user_id,)).fetchone() if user_id.isdigit() else None
+    if not emp:
+        flash("Bitte einen gültigen Mitarbeiter auswählen.", "danger")
+        return redirect(url_for("invoices_page"))
+    if not re.fullmatch(r"\d{4}-\d{2}", period):
+        flash("Bitte einen gültigen Monat (Zeitraum) wählen.", "danger")
+        return redirect(url_for("invoices_page"))
+    if not file or not file.filename:
+        flash("Bitte eine Datei auswählen.", "danger")
+        return redirect(url_for("invoices_page"))
+
+    head = file.stream.read(64)
+    file.stream.seek(0, os.SEEK_END)
+    size = file.stream.tell()
+    file.stream.seek(0)
+    mime, ext = _sniff_invoice(head)
+    if not mime:
+        flash("Nur PDF- oder Bilddateien (PNG, JPG, GIF, WebP) sind erlaubt.", "danger")
+        return redirect(url_for("invoices_page"))
+    if size == 0:
+        flash("Die Datei ist leer.", "danger")
+        return redirect(url_for("invoices_page"))
+    if size > INVOICE_MAX_BYTES:
+        flash(f"Die Datei ist zu groß (max. {INVOICE_MAX_BYTES // (1024*1024)} MB).", "danger")
+        return redirect(url_for("invoices_page"))
+
+    stored = secrets.token_hex(16) + "." + ext
+    orig = secure_filename(file.filename) or ("rechnung." + ext)
+    if not orig.lower().endswith("." + ext):
+        orig = orig.rsplit(".", 1)[0] + "." + ext
+    file.save(os.path.join(INVOICE_DIR, stored))
+    db.execute(
+        "INSERT INTO invoices (user_id, period, invoice_number, orig_name, stored_name, "
+        "content_type, size, uploaded_by, uploaded_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        (int(user_id), period, number, orig, stored, mime, size, session["username"],
+         datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")),
+    )
+    db.commit()
+    audit("INVOICE_UPLOAD", f"user_id={user_id} period={period} number={number!r} file={orig}")
+    flash("Rechnung hochgeladen.", "success")
+    return redirect(url_for("invoices_page", user_id=user_id))
+
+
+@app.route("/rechnungen/<int:iid>/delete", methods=["POST"])
+@role_required("buchhaltung", "admin")
+def invoice_delete(iid):
+    db = get_db()
+    inv = db.execute("SELECT * FROM invoices WHERE id = ?", (iid,)).fetchone()
+    if inv:
+        try:
+            os.remove(os.path.join(INVOICE_DIR, inv["stored_name"]))
+        except OSError:
+            pass
+        db.execute("DELETE FROM invoices WHERE id = ?", (iid,))
+        db.commit()
+        audit("INVOICE_DELETE", f"id={iid} user_id={inv['user_id']}")
+        flash("Rechnung gelöscht.", "success")
+    return redirect(request.referrer or url_for("invoices_page"))
+
+
+@app.route("/meine-rechnungen")
+@role_required("user", "userplus")
+def my_invoices():
+    rows = get_db().execute(
+        "SELECT * FROM invoices WHERE user_id = ? ORDER BY period DESC, uploaded_at DESC",
+        (session["user_id"],)).fetchall()
+    return render_template("meine_rechnungen.html", invoices=rows, username=session["username"])
+
+
+@app.route("/rechnungen/<int:iid>/download")
+@role_required("user", "userplus", "buchhaltung", "admin")
+def invoice_download(iid):
+    inv = get_db().execute("SELECT * FROM invoices WHERE id = ?", (iid,)).fetchone()
+    if not inv:
+        abort(404)
+    if session.get("role") not in ("buchhaltung", "admin") and inv["user_id"] != session.get("user_id"):
+        abort(404)                                   # fremde Rechnung: wie nicht vorhanden behandeln
+    path = os.path.join(INVOICE_DIR, inv["stored_name"])
+    if not os.path.isfile(path):
+        abort(404)
+    return send_file(path, mimetype=inv["content_type"] or "application/octet-stream",
+                     as_attachment=True, download_name=inv["orig_name"])
+
+
+@app.errorhandler(413)
+def _too_large(e):
+    if request.path.startswith("/rechnungen"):
+        flash(f"Die Datei ist zu groß (max. {INVOICE_MAX_BYTES // (1024*1024)} MB).", "danger")
+        return redirect(url_for("invoices_page"))
+    return "Request Entity Too Large", 413
 
 
 @app.route("/favicon.ico")
