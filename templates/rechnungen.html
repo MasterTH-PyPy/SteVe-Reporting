@@ -16,9 +16,9 @@
   <div class="card-header bg-transparent fw-semibold"><i class="bi bi-cloud-arrow-up me-1 text-primary"></i>Rechnung hochladen</div>
   <div class="card-body">
     {% if employees %}
-    <form method="post" action="{{ url_for('invoice_upload') }}" enctype="multipart/form-data" class="row g-3 align-items-end">
+    <form method="post" action="{{ url_for('invoice_upload') }}" enctype="multipart/form-data" class="row g-3 align-items-start">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-      <div class="col-6 col-md-2 order-md-first">
+      <div class="col-6 col-md-2">
         <label class="form-label fw-semibold small" for="period">Zeitraum</label>
         <input type="month" class="form-control form-control-sm" id="period" name="period"
                value="{{ default_period }}" required>
