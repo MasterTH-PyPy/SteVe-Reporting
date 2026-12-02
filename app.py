@@ -68,7 +68,7 @@ def _default_app_container(db_name: str) -> str:
 STEVE_APP_CONTAINER = os.environ.get("STEVE_APP_CONTAINER", "") or _default_app_container(DOCKER_CONTAINER)
 
 ROLES = ["admin", "buchhaltung", "userplus", "user"]
-APP_VERSION = "1.12.0"
+APP_VERSION = "1.12.1"
 
 # ─────────────────────────────────────────────
 # Logging
@@ -3037,8 +3037,20 @@ def invoices_page():
         params = (int(sel),)
     sql += " ORDER BY i.period DESC, i.uploaded_at DESC"
     rows = db.execute(sql, params).fetchall()
+
+    # Vormonat vorbelegen; je Mitarbeiter die Monate, für die schon eine Rechnung da ist
+    t = date.today()
+    pm_y, pm_m = (t.year, t.month - 1) if t.month > 1 else (t.year - 1, 12)
+    default_period = f"{pm_y}-{pm_m:02d}"
+    taken = {}
+    for r in db.execute("SELECT user_id, period FROM invoices WHERE period IS NOT NULL"):
+        taken.setdefault(str(r["user_id"]), []).append(r["period"])
+    emp_list = [{"id": e["id"], "label": (e["steve_user"] or e["username"])
+                 + (f" ({e['username']})" if e["steve_user"] else "")} for e in employees]
     return render_template("rechnungen.html", invoices=rows, employees=employees,
-                           selected=sel, username=session["username"])
+                           selected=sel, username=session["username"],
+                           default_period=default_period,
+                           emp_json=emp_list, taken_json=taken)
 
 
 @app.route("/rechnungen/upload", methods=["POST"])
@@ -3076,6 +3088,12 @@ def invoice_upload():
     if size > INVOICE_MAX_BYTES:
         flash(f"Die Datei ist zu groß (max. {INVOICE_MAX_BYTES // (1024*1024)} MB).", "danger")
         return redirect(url_for("invoices_page"))
+
+    if db.execute("SELECT 1 FROM invoices WHERE user_id = ? AND period = ?",
+                  (int(user_id), period)).fetchone():
+        flash("Für diesen Mitarbeiter gibt es für diesen Monat bereits eine Rechnung. "
+              "Zum Ersetzen zuerst die vorhandene löschen.", "danger")
+        return redirect(url_for("invoices_page", user_id=user_id))
 
     stored = secrets.token_hex(16) + "." + ext
     orig = secure_filename(file.filename) or ("rechnung." + ext)

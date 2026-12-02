@@ -18,18 +18,17 @@
     {% if employees %}
     <form method="post" action="{{ url_for('invoice_upload') }}" enctype="multipart/form-data" class="row g-3 align-items-end">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <div class="col-6 col-md-2 order-md-first">
+        <label class="form-label fw-semibold small" for="period">Zeitraum</label>
+        <input type="month" class="form-control form-control-sm" id="period" name="period"
+               value="{{ default_period }}" required>
+      </div>
       <div class="col-12 col-md-4">
         <label class="form-label fw-semibold small" for="user_id">Mitarbeiter</label>
         <select class="form-select form-select-sm" id="user_id" name="user_id" required>
           <option value="">— bitte wählen —</option>
-          {% for e in employees %}
-          <option value="{{ e.id }}" {% if selected == e.id|string %}selected{% endif %}>{{ e.steve_user or e.username }}{% if e.steve_user %} ({{ e.username }}){% endif %}</option>
-          {% endfor %}
         </select>
-      </div>
-      <div class="col-6 col-md-2">
-        <label class="form-label fw-semibold small" for="period">Zeitraum</label>
-        <input type="month" class="form-control form-control-sm" id="period" name="period" required>
+        <div class="form-text" id="empNote"></div>
       </div>
       <div class="col-6 col-md-3">
         <label class="form-label fw-semibold small" for="invoice_number">Rechnungsnummer</label>
@@ -52,6 +51,40 @@
     {% endif %}
   </div>
 </div>
+
+{% if employees %}
+<script>
+(function () {
+  const EMP   = {{ emp_json|tojson }};          // [{id, label}]
+  const TAKEN = {{ taken_json|tojson }};        // {user_id: [period, …]}
+  const period = document.getElementById('period');
+  const sel    = document.getElementById('user_id');
+  const note   = document.getElementById('empNote');
+
+  function refresh() {
+    const p = period.value;
+    const prev = sel.value;
+    const avail = EMP.filter(e => !(TAKEN[String(e.id)] || []).includes(p));
+    sel.replaceChildren();
+    const ph = document.createElement('option');
+    ph.value = ''; ph.textContent = avail.length ? '— bitte wählen —' : '— alle haben eine Rechnung —';
+    sel.appendChild(ph);
+    for (const e of avail) {
+      const o = document.createElement('option');
+      o.value = e.id; o.textContent = e.label;
+      sel.appendChild(o);
+    }
+    if (avail.some(e => String(e.id) === prev)) sel.value = prev;   // Auswahl behalten, falls noch gültig
+    const done = EMP.length - avail.length;
+    note.textContent = p
+      ? `${avail.length} von ${EMP.length} Mitarbeitern offen für ${p}` + (done ? ` (${done} bereits erledigt)` : '')
+      : '';
+  }
+  period.addEventListener('input', refresh);
+  refresh();
+})();
+</script>
+{% endif %}
 
 {# ── Liste ──────────────────────────────────────────────── #}
 <div class="card border-0 shadow-sm">
