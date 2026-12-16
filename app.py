@@ -68,7 +68,7 @@ def _default_app_container(db_name: str) -> str:
 STEVE_APP_CONTAINER = os.environ.get("STEVE_APP_CONTAINER", "") or _default_app_container(DOCKER_CONTAINER)
 
 ROLES = ["admin", "buchhaltung", "userplus", "user"]
-APP_VERSION = "1.12.1"
+APP_VERSION = "1.13.0"
 
 # ─────────────────────────────────────────────
 # Logging
@@ -265,6 +265,10 @@ def init_db():
         db.execute("ALTER TABLE web_users ADD COLUMN password_changed_at TEXT DEFAULT NULL")
     if "last_login" not in cols:
         db.execute("ALTER TABLE web_users ADD COLUMN last_login TEXT DEFAULT NULL")
+    scols = {r[1] for r in db.execute("PRAGMA table_info(web_sessions)")}
+    if "last_active" not in scols:
+        db.execute("ALTER TABLE web_sessions ADD COLUMN last_active TEXT DEFAULT NULL")
+        db.execute("UPDATE web_sessions SET last_active = last_seen")
     db.commit()
 
     row = db.execute("SELECT COUNT(*) AS cnt FROM web_users").fetchone()
@@ -1444,7 +1448,44 @@ def build_excel(transactions: list, label: str, date_from: str = "", date_to: st
 # ─────────────────────────────────────────────
 
 SESSION_ONLINE_MIN  = 5     # gilt als "online", wenn letzte Aktivität jünger ist
-SESSION_KEEP_DAYS   = 31    # = Flask PERMANENT_SESSION_LIFETIME (Default)
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return max(0, int(os.environ.get(name, default)))
+    except ValueError:
+        return default
+
+# Sitzungs-Limits (0 = aus), per .env überschreibbar
+SESSION_IDLE_MIN     = _env_int("SESSION_IDLE_MIN", 60)      # Abmeldung nach X min ohne Klick
+SESSION_MAX_HOURS    = _env_int("SESSION_MAX_HOURS", 12)     # Höchstdauer ab Anmeldung
+SESSION_MAX_PER_USER = _env_int("SESSION_MAX_PER_USER", 3)   # gleichzeitige Sitzungen je Benutzer
+SESSION_KEEP_DAYS    = 31   # Obergrenze für Altlasten in der Tabelle
+
+from datetime import timedelta as _td
+app.config["PERMANENT_SESSION_LIFETIME"] = _td(hours=SESSION_MAX_HOURS) if SESSION_MAX_HOURS else _td(days=SESSION_KEEP_DAYS)
+
+
+def _is_auto_refresh() -> bool:
+    """Hintergrund-Abfragen (Live-Kacheln, Sitzungsliste …) zählen nicht als Aktivität."""
+    return request.headers.get("X-Auto-Refresh") == "1"
+
+
+def _expired_reason(row) -> str:
+    """'' wenn gültig, sonst Grund für die Abmeldung."""
+    if SESSION_MAX_HOURS and row["created_at"] < _utc(hours=SESSION_MAX_HOURS):
+        return "max"
+    if SESSION_IDLE_MIN and (row["last_active"] or row["last_seen"]) < _utc(minutes=SESSION_IDLE_MIN):
+        return "idle"
+    return ""
+
+
+def purge_expired_sessions(db) -> None:
+    db.execute("DELETE FROM web_sessions WHERE last_seen < ?", (_utc(days=SESSION_KEEP_DAYS),))
+    if SESSION_MAX_HOURS:
+        db.execute("DELETE FROM web_sessions WHERE created_at < ?", (_utc(hours=SESSION_MAX_HOURS),))
+    if SESSION_IDLE_MIN:
+        db.execute("DELETE FROM web_sessions WHERE COALESCE(last_active, last_seen) < ?",
+                   (_utc(minutes=SESSION_IDLE_MIN),))
 
 def _utc(dt=None, **delta) -> str:
     from datetime import timedelta
@@ -1454,11 +1495,21 @@ def create_session_row(db) -> None:
     sid = secrets.token_urlsafe(24)
     session["sid"] = sid
     now = _utc()
-    db.execute("INSERT INTO web_sessions (sid, user_id, username, ip, user_agent, created_at, last_seen) "
-               "VALUES (?,?,?,?,?,?,?)",
+    purge_expired_sessions(db)
+    db.execute("INSERT INTO web_sessions (sid, user_id, username, ip, user_agent, created_at, last_seen, last_active) "
+               "VALUES (?,?,?,?,?,?,?,?)",
                (sid, session["user_id"], session["username"], request.remote_addr,
-                (request.headers.get("User-Agent") or "")[:300], now, now))
-    db.execute("DELETE FROM web_sessions WHERE last_seen < ?", (_utc(days=SESSION_KEEP_DAYS),))
+                (request.headers.get("User-Agent") or "")[:300], now, now, now))
+    if SESSION_MAX_PER_USER:
+        # Älteste Sitzungen des Benutzers beenden, wenn das Limit überschritten ist
+        old = db.execute("SELECT sid FROM web_sessions WHERE user_id=? AND sid<>? "
+                         "ORDER BY COALESCE(last_active, last_seen) DESC, rowid DESC LIMIT -1 OFFSET ?",
+                         (session["user_id"], sid, SESSION_MAX_PER_USER - 1)).fetchall()
+        for r in old:
+            db.execute("DELETE FROM web_sessions WHERE sid=?", (r["sid"],))
+        if old:
+            log.info("SESSION_LIMIT | user=%s | ip=%s | beendet=%d",
+                     session["username"], request.remote_addr, len(old))
     db.commit()
 
 def end_sessions_of_user(db, user_id: int, keep_sid: str = None) -> int:
@@ -1479,18 +1530,34 @@ def track_session():
         # Session von vor dem Update → einmalig registrieren statt rauszuwerfen
         create_session_row(db)
         return
-    row = db.execute("SELECT last_seen FROM web_sessions WHERE sid=?", (sid,)).fetchone()
-    if not row:
-        # Vom Admin beendet (oder abgelaufen)
-        log.info("SESSION_ENDED | user=%s | ip=%s", session.get("username"), request.remote_addr)
+    row = db.execute("SELECT created_at, last_seen, last_active FROM web_sessions WHERE sid=?",
+                     (sid,)).fetchone()
+    reason = "ended" if not row else _expired_reason(row)
+    if reason:
+        # Vom Admin beendet, Limit erreicht oder abgelaufen
+        if row:
+            db.execute("DELETE FROM web_sessions WHERE sid=?", (sid,))
+            db.commit()
+        log.info("SESSION_%s | user=%s | ip=%s",
+                 {"ended": "ENDED", "idle": "IDLE_TIMEOUT", "max": "MAX_AGE"}[reason],
+                 session.get("username"), request.remote_addr)
         session.clear()
-        if request.path.startswith("/api/"):
-            abort(401)
-        flash("Deine Sitzung wurde beendet. Bitte melde dich erneut an.", "warning")
+        flash({"ended": "Deine Sitzung wurde beendet. Bitte melde dich erneut an.",
+               "idle":  f"Du wurdest nach {SESSION_IDLE_MIN} Minuten ohne Aktivität abgemeldet.",
+               "max":   f"Deine Sitzung ist nach {SESSION_MAX_HOURS} Stunden abgelaufen. "
+                        f"Bitte melde dich erneut an."}[reason], "warning")
+        if request.path.startswith(("/api/", "/admin/api/")) or _is_auto_refresh():
+            abort(401)   # Seite lädt neu → Login zeigt die Meldung
         return redirect(url_for("login"))
-    if row["last_seen"] < _utc(seconds=60):     # max. 1 Schreibzugriff pro Minute
-        db.execute("UPDATE web_sessions SET last_seen=?, ip=? WHERE sid=?",
-                   (_utc(), request.remote_addr, sid))
+    now, active = _utc(), not _is_auto_refresh()
+    # Schreibzugriffe drosseln: höchstens einmal pro Minute
+    if row["last_seen"] < _utc(seconds=60) or (active and (row["last_active"] or "") < _utc(seconds=60)):
+        if active:
+            db.execute("UPDATE web_sessions SET last_seen=?, last_active=?, ip=? WHERE sid=?",
+                       (now, now, request.remote_addr, sid))
+        else:
+            db.execute("UPDATE web_sessions SET last_seen=?, ip=? WHERE sid=?",
+                       (now, request.remote_addr, sid))
         db.commit()
 
 
@@ -2050,6 +2117,8 @@ def admin_users():
 
 def sessions_overview() -> list:
     db = get_db()
+    purge_expired_sessions(db)
+    db.commit()
     online_since = _utc(minutes=SESSION_ONLINE_MIN)
     out = []
     for s in db.execute("SELECT s.*, u.role FROM web_sessions s "
@@ -2063,7 +2132,7 @@ def sessions_overview() -> list:
             "ip":         s["ip"] or "",
             "client":     short_ua(s["user_agent"]),
             "created_at": local_dt(s["created_at"]),
-            "last_seen":  local_dt(s["last_seen"]),
+            "last_seen":  local_dt(s["last_active"] or s["last_seen"]),
             "online":     s["last_seen"] >= online_since,
             "current":    s["sid"] == session.get("sid"),
         })

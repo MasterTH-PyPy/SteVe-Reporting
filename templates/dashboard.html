@@ -564,7 +564,7 @@ window.addEventListener('load', function() {
 
   async function load() {
     try {
-      const r = await fetch('{{ url_for("api_live") }}', { credentials: 'same-origin' });
+      const r = await fetch('{{ url_for("api_live") }}', { credentials: 'same-origin', headers: { 'X-Auto-Refresh': '1' } });
       if (r.status === 401 || r.redirected) { location.reload(); return; }
       render(await r.json());
       document.getElementById('liveUpdated').lastChild.textContent =

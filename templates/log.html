@@ -227,7 +227,8 @@
     busy = true;
     $('refreshSpin').classList.remove('d-none'); $('refreshIcon').classList.add('d-none');
     try {
-      const r = await fetch(API + '?lines=' + $('lineCount').value, { credentials: 'same-origin' });
+      const r = await fetch(API + '?lines=' + $('lineCount').value, { credentials: 'same-origin', headers: { 'X-Auto-Refresh': '1' } });
+      if (r.status === 401 || r.redirected) { location.reload(); return; }
       const d = await r.json();
       if (!d.ok) {
         $('logError').textContent = d.error || 'Log konnte nicht gelesen werden.';
